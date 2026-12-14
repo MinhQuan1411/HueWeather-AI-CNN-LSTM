@@ -24,8 +24,8 @@
 ## 📑 Mục lục
 1. [Giới thiệu đề tài](#1-giới-thiệu-đề-tài)
 2. [Sơ đồ khối hệ thống](#2-sơ-đồ-khối-hệ-thống)
-3. [Dữ liệu](#3-dữ-liệu)
-4. [Mô hình AI](#4-mô-hình-ai)
+3. [Dữ liệu & tiền xử lý](#3-dữ-liệu)
+4. [Mô hình AI](#4-mô-hình-ai) — gồm mục 4.1 *Vì sao 21 biến → 7 biến*
 5. [Kết quả thực nghiệm](#5-kết-quả-thực-nghiệm)
 6. [Giao diện web Streamlit](#6-giao-diện-web-streamlit)
 7. [Cấu trúc thư mục](#7-cấu-trúc-thư-mục)
@@ -216,30 +216,196 @@ sequenceDiagram
 
 ## 3. Dữ liệu
 
+### 3.1 Nguồn dữ liệu
+
 | File | Nguồn | Kích thước | Mô tả |
 |---|---|---|---|
 | `data/oiko_hue_2015_to_2025.csv` | ERA5 (Copernicus) tải qua **Oikolab** | 87.696 dòng giờ · 10 cột | Nhiệt độ, điểm sương, độ ẩm, tốc độ và hướng gió; giờ UTC, `utc_offset = 7` |
 | `data/oiko_hue_2015_2025.csv` | Sinh ra bởi `data_merge_api.py` | 3.654 dòng ngày · 190 cột | 21 biến đầu vào, đặc trưng thời gian, lag, rolling, nhãn cảnh báo, target t+1…t+30 |
 | `data/live_training_data.csv` | Sinh ra khi chạy *Dự báo Tương lai* | — | **Không đưa lên repo**, app tự tạo lại |
 
-**21 biến đầu vào của model** (`model/feature_cols_multi.pkl`):
+### 3.2 Tiền xử lý dữ liệu
 
-| Nhóm | Biến |
-|---|---|
-| 10 biến gốc | `temperature`, `dewpoint_temperature`, `relative_humidity`, `wind_speed`, `wind_direction`, `precipitation`, `cloud_cover`, `pressure`, `wind_gust`, `uv_index` |
-| 11 biến bổ sung (Open-Meteo) | `shortwave_radiation`, `direct_radiation`, `diffuse_radiation`, `cloudcover_low/mid/high`, `visibility`, `soil_temperature_0cm`, `soil_moisture_0_1cm`, `wind_u_component_10m`, `wind_v_component_10m` |
+Dữ liệu thô đi qua **4 bước**: 2 bước đầu chạy một lần bằng `python data_merge_api.py` để tạo file CSV theo ngày; 2 bước sau chạy mỗi lần huấn luyện (`train_monthly.py`).
 
-**7 biến đầu ra** (`model/target_cols_multi.pkl`): `temperature`, `precipitation`, `precipitation_probability`, `wind_speed`, `wind_direction`, `wind_gust`, `uv_index`.
+```mermaid
+flowchart TB
+    subgraph S1["① Gộp dữ liệu giờ → ngày · data_merge_api.load_hourly_and_resample"]
+        A1["🛰️ ERA5 theo giờ<br/>87.696 dòng · 5 biến"] --> A2["🔤 Đổi tên cột chuẩn<br/>độ ẩm 0–1 → %"] --> A3["📅 resample('D').mean()<br/>giữ 2015-01-01 → 2025-01-01"]
+    end
+    subgraph S2["② Lấy thêm 16 biến · weather_api.fetch_enriched_daily"]
+        B1["🌐 Archive API daily<br/>mưa tổng · gió giật max · UV max<br/>áp suất · mây · bức xạ"] --> B3["🧮 Quy đổi & điền giá trị suy ra<br/>bức xạ MJ/m² → W/m²<br/>điểm sương · UV · độ mây"]
+        B2["🌐 Archive API hourly<br/>mây 3 tầng · tầm nhìn · đất · gió u/v<br/>→ trung bình ngày"] --> B3
+    end
+    subgraph S3["③ Ghép & tạo đặc trưng · data_merge_api.merge_and_save"]
+        C1["🔗 Left join theo ngày<br/>bỏ cột text / icon"] --> C2["🧩 Đặc trưng thời gian · Δ áp suất<br/>lag · rolling · climatology · target t+k"] --> C3["🌧️ Tính XS mưa bằng công thức<br/>từ lượng mưa + độ ẩm"] --> C4["🩹 Điền NaN<br/>nội suy → ffill/bfill → median"] --> C5["✂️ IQR k=3 · mutual information"] --> C6["💾 oiko_hue_2015_2025.csv<br/>3.654 ngày × 190 cột"]
+    end
+    subgraph S4["④ Làm sạch khi huấn luyện · train_monthly.py"]
+        D1["🎯 Chọn 21 biến vào + 7 biến ra"] --> D2["📏 Clip giới hạn vật lý"] --> D3["⏱️ Chia 70 / 15 / 15 theo thời gian"] --> D4["✂️ IQR k=3 — ngưỡng từ TRAIN"] --> D5["📐 MinMaxScaler fit trên TRAIN"] --> D6["🪟 Cửa sổ trượt<br/>X: 30 ngày × 21 biến → y: 7 biến ngày 31"]
+    end
+    A3 --> C1
+    B3 --> C1
+    C6 --> D1
 
-**Các bước làm sạch** (`Data_cleaner.py`, `_clean_train_val_test_split`):
-1. Chuẩn hoá `datetime`, sắp xếp theo thời gian.
-2. Nội suy tuyến tính → ffill → bfill → median.
-3. Cắt (clip) theo giới hạn vật lý, ví dụ nhiệt độ 5–42 °C.
-4. Cắt ngoại lai theo IQR (k = 3). **Ngưỡng chỉ tính trên tập train**, rồi áp dụng cho val và test.
+    classDef input fill:#E3F2FD,stroke:#1E88E5,stroke-width:2px,color:#0D47A1
+    classDef ctrl fill:#E8F5E9,stroke:#43A047,stroke-width:2px,color:#1B5E20
+    classDef comm fill:#FFF8E1,stroke:#F9A825,stroke-width:2px,color:#E65100
+    classDef proc fill:#EDE7F6,stroke:#5E35B1,stroke-width:2px,color:#311B92
+    classDef store fill:#E0F7FA,stroke:#00ACC1,stroke-width:2px,color:#006064
+    classDef out fill:#FFEBEE,stroke:#E53935,stroke-width:2px,color:#B71C1C
+    class A1,B1,B2 input
+    class A2,A3,B3 comm
+    class C1,C2,C3,C4,C5 proc
+    class C6 store
+    class D1,D2,D3,D4,D5 ctrl
+    class D6 out
+    style S1 fill:#F8FAFC,stroke:#94A3B8,stroke-width:1px,stroke-dasharray:5 3,color:#334155
+    style S2 fill:#F8FAFC,stroke:#94A3B8,stroke-width:1px,stroke-dasharray:5 3,color:#334155
+    style S3 fill:#F8FAFC,stroke:#94A3B8,stroke-width:1px,stroke-dasharray:5 3,color:#334155
+    style S4 fill:#F8FAFC,stroke:#94A3B8,stroke-width:1px,stroke-dasharray:5 3,color:#334155
+```
+
+**Bước ① — Gộp dữ liệu giờ thành ngày** (`data_merge_api.load_hourly_and_resample`)
+
+| Việc làm | Chi tiết | Lý do |
+|---|---|---|
+| Đọc ERA5 theo giờ | 87.696 dòng (2015–2025), cột `datetime (UTC)` | Dữ liệu gốc đáng tin cậy, đủ 10 năm liên tục |
+| Đổi tên cột | `temperature (degC)` → `temperature`, `relative_humidity (0-1)` → `relative_humidity`… | Thống nhất tên giữa CSV và API |
+| Đổi đơn vị độ ẩm | Nếu giá trị lớn nhất ≤ 1,5 thì nhân 100 (0–1 → %) | Khớp với đơn vị % của Open-Meteo |
+| Gộp theo ngày | `resample('D').mean()`: 24 giá trị giờ → 1 giá trị trung bình ngày | Model dự báo theo **ngày**; giảm nhiễu theo giờ |
+| Cắt khoảng thời gian | Giữ 2015-01-01 → 2025-01-01 | → **3.654 ngày** |
+
+**Bước ② — Lấy thêm 16 biến từ Open-Meteo Archive** (`fetch_api_chunks` → `weather_api.fetch_enriched_daily`)
+
+| Việc làm | Chi tiết | Lý do |
+|---|---|---|
+| Tải theo đợt | Mỗi đợt 365 ngày, nghỉ 2 giây giữa các đợt; retry khi timeout / lỗi 429 | Tránh request quá dài và giới hạn tần suất của API |
+| Biến có sẵn dạng ngày | `precipitation_sum` (tổng), `wind_gusts_10m_max` (lớn nhất), `uv_index_max`, `pressure_msl_mean`, `cloud_cover_mean`, `*_radiation_sum` | Mưa cần **tổng** ngày, gió giật cần **cực đại** ngày, không phải trung bình |
+| Biến chỉ có dạng giờ | Mây tầng thấp/giữa/cao, tầm nhìn, nhiệt độ và độ ẩm đất, gió u/v → **trung bình** theo ngày | API không có bản tổng hợp ngày cho các biến này |
+| Quy đổi đơn vị | Bức xạ MJ/m²/ngày → W/m² (× 10⁶ / 86.400) | Đưa về cùng thang với dữ liệu giờ |
+| Điền giá trị suy ra khi API trả rỗng (`_add_derived_cols`) | Điểm sương ≈ T − (100 − RH)/5 · UV ≈ bức xạ × 0,25 · độ mây suy từ `weather_code` · mặc định áp suất 1010 hPa, tầm nhìn 10 km | Không để thiếu cột khi API thiếu dữ liệu một số năm |
+
+**Bước ③ — Ghép và tạo đặc trưng** (`data_merge_api.merge_and_save`)
+
+| Việc làm | Chi tiết | Lý do |
+|---|---|---|
+| Ghép 2 nguồn | Left join theo ngày; với cột trùng tên thì lấy giá trị CSV, thiếu thì lấy từ API | Giữ ERA5 làm "xương sống", API bổ sung |
+| Bỏ cột không dùng | `weather_icon`, `weather_condition`, `precipitation_accumulated`, `weather_code` | Cột chữ / icon / tích luỹ không phải đầu vào số |
+| Đặc trưng thời gian | năm, tháng, ngày, `dayofyear`, tuần, mùa, **sin/cos** của tháng và ngày-trong-năm | Mã hoá tính chu kỳ (tháng 12 gần tháng 1) |
+| Đặc trưng quá khứ | Δ áp suất 1/3/7 ngày; lag nhiệt độ/mưa/áp suất/gió/độ ẩm; trung bình trượt 3/7/14/30 ngày | Mô tả xu hướng gần (áp suất giảm thường báo mưa) |
+| Baseline & target nhiều tầm | `temp_baseline_clim`, `precip_baseline_clim`; `temp_t1…t30`, `precip_t1…t30` | Phục vụ so sánh baseline và các thử nghiệm dự báo xa |
+| **Xác suất mưa** | Ngày có mưa: trung bình của (giờ mưa ước tính) và (50 + 4 × lượng mưa, giới hạn 50–95%). Ngày không mưa: 5–20% theo độ ẩm | ERA5 và Open-Meteo Archive **không có** xác suất mưa → phải tự tạo |
+| Điền NaN | Nội suy tuyến tính → ffill → bfill → median | Chuỗi thời gian không được có lỗ |
+| Cắt ngoại lai | IQR với k = 3 (trừ hướng gió) | Loại giá trị lỗi rất lớn nhưng vẫn giữ sự kiện cực trị thật (k = 3 nới hơn k = 1,5 thông thường) |
+| Chọn đặc trưng | Mutual information với nhiệt độ, giữ top 40, ghi vào cột `_selected_features` | Tham khảo cho thí nghiệm; model chính chưa dùng |
+| Ghi file | Ghi ra file tạm rồi đổi tên | Không làm hỏng CSV cũ nếu lỗi giữa chừng → **3.654 dòng × 190 cột** |
+
+**Bước ④ — Làm sạch khi huấn luyện** (`train_monthly.load_model_data` + `_clean_train_val_test_split`)
+
+| Việc làm | Chi tiết | Lý do |
+|---|---|---|
+| Chọn cột | 21 biến đầu vào + 7 biến đầu ra (190 cột chỉ dùng 22 cột). Nếu CSV có < 5 biến mới thì tự lùi về 10 biến gốc | Model nhỏ gọn, tránh quá nhiều đặc trưng trùng lặp |
+| Điền NaN lần nữa | Nội suy → ffill/bfill → median | Đảm bảo 0 giá trị thiếu trước khi đưa vào mạng |
+| Clip vật lý (`_PHYSICAL_BOUNDS`) | Ví dụ nhiệt độ 5–42 °C, độ ẩm 20–100%, áp suất 970–1040 hPa, mưa 0–400 mm, UV 0–12 | Loại giá trị không thể xảy ra ở Huế |
+| Chia tập theo thời gian | 70% train (2015 → ~01/2022) · 15% val (→ ~07/2023) · 15% test (→ 01/2025) | Không xáo trộn → không "nhìn trước tương lai" |
+| IQR k = 3 | Ngưỡng **tính trên train**, áp cho val và test (bỏ qua hướng gió và mưa) | Không rò rỉ thông tin từ tập test |
+| Chuẩn hoá | `MinMaxScaler` riêng cho đầu vào và đầu ra, **fit trên train** | Đưa các biến khác đơn vị (hPa, %, mm, W/m²) về 0–1 để mạng học ổn định |
+| Cửa sổ trượt | X = 30 ngày liên tiếp × 21 biến, y = 7 biến của ngày thứ 31 | Train 2.527 · val 518 · test 519 mẫu |
+
+### 3.3 Danh sách 21 biến đầu vào
+
+| Nhóm | Biến | Nguồn | Gộp theo ngày | Đơn vị |
+|---|---|---|---|---|
+| Nhiệt – ẩm | `temperature`, `dewpoint_temperature`, `relative_humidity` | ERA5 | trung bình | °C, °C, % |
+| Gió | `wind_speed`, `wind_direction` | ERA5 | trung bình | m/s, ° |
+| Gió | `wind_gust` | Open-Meteo | lớn nhất | km/h (API mặc định — xem nhược điểm #1) |
+| Gió | `wind_u_component_10m`, `wind_v_component_10m` | Open-Meteo | trung bình | — |
+| Mưa | `precipitation` | Open-Meteo | tổng | mm |
+| Áp suất | `pressure` | Open-Meteo | trung bình | hPa |
+| Mây | `cloud_cover`, `cloudcover_low/mid/high` | Open-Meteo | trung bình | % |
+| Bức xạ | `uv_index` | Open-Meteo | lớn nhất | — |
+| Bức xạ | `shortwave_radiation`, `direct_radiation`, `diffuse_radiation` | Open-Meteo | tổng → W/m² | W/m² |
+| Khác | `visibility` | Open-Meteo | trung bình | m |
+| Đất | `soil_temperature_0cm`, `soil_moisture_0_1cm` | Open-Meteo | trung bình | °C, m³/m³ |
 
 ---
 
 ## 4. Mô hình AI
+
+### 4.1 Vì sao 21 biến đầu vào nhưng chỉ dự báo 7 biến?
+
+Model **không bỏ đi 15 biến nào**: cả 21 biến của 30 ngày trước đều được đưa vào mạng. Điểm khác nhau là **vai trò** của từng biến:
+
+```mermaid
+flowchart LR
+    subgraph IN["📥 21 biến đầu vào · 30 ngày gần nhất"]
+        T7["🎯 6 biến cũng là đầu ra<br/>nhiệt độ · mưa · tốc độ gió<br/>hướng gió · gió giật · UV"]
+        P14["🔬 15 biến giải thích<br/>độ ẩm · điểm sương · áp suất · mây ×4<br/>bức xạ ×3 · tầm nhìn · đất ×2 · gió u/v"]
+    end
+    M["🧠 CNN 1D + LSTM<br/>+ LightGBM"]
+    subgraph OUT["📤 7 biến đầu ra · ngày t+1"]
+        O["🌡️ nhiệt độ · 🌧️ lượng mưa · ☔ XS mưa<br/>💨 tốc độ gió · 🧭 hướng gió · 🌬️ gió giật · ☀️ UV"]
+    end
+    subgraph APP["🖥️ Dùng trong app"]
+        U1["🃏 Thẻ thời tiết"]
+        U2["💡 Lời khuyên theo ngày"]
+        U3["⚠️ Cảnh báo bão · mưa lớn · nắng nóng · lũ"]
+    end
+    T7 --> M
+    P14 --> M
+    M --> O
+    O --> U1
+    O --> U2
+    O --> U3
+
+    classDef input fill:#E3F2FD,stroke:#1E88E5,stroke-width:2px,color:#0D47A1
+    classDef ctrl fill:#E8F5E9,stroke:#43A047,stroke-width:2px,color:#1B5E20
+    classDef comm fill:#FFF8E1,stroke:#F9A825,stroke-width:2px,color:#E65100
+    classDef proc fill:#EDE7F6,stroke:#5E35B1,stroke-width:2px,color:#311B92
+    classDef out fill:#FFEBEE,stroke:#E53935,stroke-width:2px,color:#B71C1C
+    class T7 input
+    class P14 comm
+    class M proc
+    class O ctrl
+    class U1,U2,U3 out
+    style IN fill:#F8FAFC,stroke:#94A3B8,stroke-width:1px,stroke-dasharray:5 3,color:#334155
+    style OUT fill:#F8FAFC,stroke:#94A3B8,stroke-width:1px,stroke-dasharray:5 3,color:#334155
+    style APP fill:#F8FAFC,stroke:#94A3B8,stroke-width:1px,stroke-dasharray:5 3,color:#334155
+```
+
+**7 biến đầu ra** (`MODEL_TARGETS` trong `train_monthly.py`) là đúng những gì người dùng cần đọc trên bản tin thời tiết:
+
+| Biến đầu ra | Ý nghĩa | Dùng ở đâu trong app |
+|---|---|---|
+| `temperature` | Nhiệt độ trung bình ngày | Thẻ thời tiết, cảnh báo nắng nóng (> 38 °C), lời khuyên |
+| `precipitation` | Tổng lượng mưa ngày | Thẻ thời tiết, cảnh báo mưa lớn (> 50 mm) và lũ (> 100 mm), lời khuyên ngập / sạt lở |
+| `precipitation_probability` | Xác suất mưa | Thẻ thời tiết, lời khuyên mang ô |
+| `wind_speed` | Tốc độ gió trung bình | Thẻ thời tiết |
+| `wind_direction` | Hướng gió | Thẻ thời tiết (đổi ra B, ĐB, Đ…) |
+| `wind_gust` | Gió giật lớn nhất | Cảnh báo bão, lời khuyên gia cố nhà cửa |
+| `uv_index` | Chỉ số UV | Lời khuyên chống nắng |
+
+**15 biến chỉ làm đầu vào** là "nguyên nhân vật lý" giúp đoán 7 biến trên:
+
+| Nhóm biến | Vai trò vật lý |
+|---|---|
+| Độ ẩm, điểm sương | Không khí càng gần bão hoà thì càng dễ mưa; ảnh hưởng nhiệt độ cảm nhận |
+| Áp suất | Áp suất giảm thường báo hiệu áp thấp, mưa, gió mạnh |
+| Mây (tổng + 3 tầng) | Mây che làm giảm nắng, UV và nhiệt độ ban ngày; mây tầng thấp liên quan mưa |
+| Bức xạ (tổng, trực tiếp, khuếch tán) | Năng lượng mặt trời quyết định nhiệt độ và UV |
+| Tầm nhìn | Giảm khi có mưa, sương mù |
+| Nhiệt độ, độ ẩm đất | "Bộ nhớ" của mưa những ngày trước; đất bão hoà làm tăng nguy cơ ngập |
+| Gió u/v | Thành phần gió Đông–Tây, Bắc–Nam, mã hoá hướng gió liên tục (không bị nhảy 359° → 0°) |
+
+**Vì sao không dự báo luôn cả 21 biến:**
+1. **Mục tiêu sử dụng:** app chỉ hiển thị 7 biến. Dự báo thêm 15 biến khó hiểu với người dùng phổ thông (bức xạ khuếch tán, độ ẩm đất…) không mang lại giá trị trực tiếp.
+2. **Tập trung năng lực model:** mạng dùng chung một hàm loss MSE cho mọi đầu ra. Thêm 15 đầu ra phụ sẽ chia sẻ "sức học" của các lớp cuối, làm giảm độ chính xác ở 7 biến chính.
+3. **Ít tham số, train nhanh hơn**, phù hợp chỉ có khoảng 2.500 mẫu huấn luyện.
+4. **6/7 đầu ra cũng có trong đầu vào** (dạng tự hồi quy: dùng nhiệt độ quá khứ để dự báo nhiệt độ tương lai). Riêng `precipitation_probability` **không** có trong đầu vào vì nó được tính bằng công thức từ lượng mưa và độ ẩm (mục 3.2, bước ③).
+
+> **Hệ quả cần biết:** vì 15 biến giải thích không được dự báo, khi dự báo nhiều ngày liên tiếp (đệ quy), chúng bị **giữ nguyên giá trị của ngày cuối cùng**. Đây là nguyên nhân chính khiến dự báo 30–90 ngày bị "phẳng" (xem nhược điểm #3 và hướng phát triển 5–6).
+
+### 4.2 Các thành phần mô hình
 
 | Thành phần | File / hàm | Chi tiết |
 |---|---|---|
@@ -409,13 +575,15 @@ Các điểm dưới đây được kiểm tra trực tiếp từ code và dữ 
 | 4 | **Ngày dự báo gán cứng từ "hôm nay + 1"** | `predict_future()` đặt `forecast_start = today + 1` kể cả khi dữ liệu seed dừng trước đó (Archive API trễ khoảng 5 ngày, hoặc dùng model cũ). | Có thể lệch ngày giữa chuỗi đầu vào và ngày ghi trên kết quả. |
 | 5 | **Hai nguồn dữ liệu khác nhau** | Train dùng ERA5 qua Oikolab (5 biến) + Open-Meteo (16 biến); phần live chỉ dùng Open-Meteo. | Phân phối khác nhau giữa train và live, model live kém hơn model chính. |
 | 6 | **`feature_pipeline` sinh khoảng 150 đặc trưng nhưng model không dùng** | Model chỉ lấy `ALL_MODEL_FEATURES` (21 biến gốc); `model/feature_cols_pipeline.pkl` là danh sách rỗng. | Tốn thời gian tính toán; tài liệu nói có lag/rolling nhưng model thực tế không học từ chúng. |
-| 7 | **Rò rỉ nhẹ ở baseline và nội suy** | `temp_baseline_clim` lấy trung bình theo ngày-tháng trên **toàn bộ** dữ liệu, kể cả test. Nội suy NaN thực hiện trước khi chia tập. | Baseline Climatology trông tốt hơn thực tế; so sánh chưa hoàn toàn công bằng. |
+| 7 | **Rò rỉ nhẹ ở baseline, nội suy và IQR** | `temp_baseline_clim` lấy trung bình theo ngày-tháng trên **toàn bộ** dữ liệu, kể cả test. Nội suy NaN và bước cắt IQR trong `data_merge_api.py` được tính trên toàn bộ 10 năm **trước khi** chia tập (bước ④ mới tính lại trên train). | Baseline Climatology trông tốt hơn thực tế; so sánh chưa hoàn toàn công bằng. |
 | 8 | **Ensemble chưa hiệu quả** | LightGBM chỉ nhận **trung bình** của cửa sổ 30 ngày, mất thông tin thứ tự thời gian. | Kết quả sau blend không tốt hơn mạng nơ-ron. |
 | 9 | **Chỉ số và mã hoá chưa phù hợp với một số biến** | MAPE của mưa là 340% do chia cho các ngày mưa rất nhỏ. Hướng gió (biến góc 0–360°) dùng MSE trực tiếp. | Chỉ số gây hiểu nhầm; hướng gió dự báo kém (R² 0,18). |
 | 10 | **Mưa lớn và lũ dự báo yếu** | Loss MSE, dữ liệu theo ngày, không có cơ chế cho sự kiện hiếm. | Mưa cực trị bị đánh giá thấp, trong khi đây là điều quan trọng nhất với Huế. |
 | 11 | **Code lặp và tài liệu chưa khớp** | `_PHYSICAL_BOUNDS`, `_fill_nan_series`, `_clean_seed_for_inference` lặp ở 4–5 file. Docstring ghi "22 biến input", thực tế là 21. `CHANGELOG` ghi `tests/test_feature_pipeline.py` nhưng file nằm ở thư mục gốc. | Khó bảo trì; sửa một chỗ dễ quên chỗ khác. |
 | 12 | **Môi trường chưa cố định** | `requirements.txt` dùng `>=`, thiếu `lightgbm`; không ghi phiên bản TensorFlow đã train. | File `.keras` / `.pkl` có thể không load được với phiên bản thư viện khác. |
 | 13 | **Train trực tiếp trong app** | Bấm "Bắt đầu" ở trang Dự báo Tương lai sẽ gọi API, train lại toàn bộ model và ghi đè file trong `model/`. | Chậm (vài phút), giao diện bị chặn trong lúc chạy. |
+| 14 | **Lệch múi giờ khi gộp ngày** | ERA5 có giờ UTC và được `resample('D')` theo **ngày UTC** (07:00 → 07:00 giờ Việt Nam), trong khi Open-Meteo tổng hợp theo ngày `Asia/Bangkok` (00:00 → 24:00). | 5 biến ERA5 và 16 biến API của cùng một "ngày" lệch nhau 7 giờ; tổng mưa / gió giật max có thể rơi sang ngày bên cạnh. |
+| 15 | **Xác suất mưa là biến tự tạo** | `precipitation_probability` tính bằng công thức từ lượng mưa và độ ẩm (`_add_precip_probability`), không phải số liệu quan trắc. | R² của biến này chỉ cho biết model bắt chước công thức tốt đến đâu, **không** phản ánh khả năng dự báo xác suất mưa thật. |
 
 ---
 
