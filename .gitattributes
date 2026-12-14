@@ -1,0 +1,4 @@
+*.csv text eol=lf
+*.png binary
+*.keras binary
+*.pkl binary

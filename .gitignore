@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Secrets
+.env
+*.key
+
+# Dữ liệu sinh ra khi chạy (app tự tạo lại)
+data/live_training_data.csv
+
+# Kết quả chạy dự báo / đánh giá
+outputs/*.csv
+outputs/*.json
+outputs/plots/*.png
+model/future_forecast_today.pkl
+model/benchmark_*
